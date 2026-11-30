@@ -1299,6 +1299,7 @@ struct CodeGen {
     void ConstructCall(Call *c, TypeExpr *et, const string &stk, TypeExpr *want,
                        const string &lenlv);
     TypeExpr *AdtFrom(Node *n);
+    bool NeverReturns(Call *c);
     void GenAdtAdapted(TypeExpr *from, TypeExpr *to, const Dst &d, Line ln,
                        const function<void(const Dst &)> &gen);
     Dst VariantBehindTag(TypeExpr *from, TypeExpr *to, const Dst &d);
@@ -1638,7 +1639,7 @@ struct CodeGen {
     // ------------------------------------------------------------------
     // Function bodies.
 
-    void DetectNrvo(FnSpec *sp);
+    void DetectNrvo(FnSpec *sp, bool er);
     // What a specialization's C declaration says besides its signature.
     static const char *FnAttrs(FnSpec *sp) {
         return sp->outofline ? "GS_NOINLINE " : sp->cinline ? "GS_INLINE " : "";

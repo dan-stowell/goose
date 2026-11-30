@@ -397,12 +397,12 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
         auto rt = rv.type;
         if (IsPlainRef(rt)) rt = rt->ref->sub;
         if (d.args[0] == 'e') {
-            auto av = DecayRef(CheckV(args[1], nullptr));
+            auto av = DecayRef(Probe(args[1]));
             // The element's own type is what completes the array (JudgeCastAt).
             JudgeCastAt(args[1], nullptr, av);
             CompletePending(rt, PendingElemFrom(av, args[1]), c->line);
         } else if (d.args[0] == 'a') {
-            auto av = DecayRef(CheckV(args[1], nullptr));
+            auto av = DecayRef(Probe(args[1]));
             CompletePending(rt, PendingElemFromSeq(av, c), c->line);
         } else if (d.kind == B_FORMAT) {
             CompletePending(rt, ast.inttypes[IS_U8], c->line);
@@ -569,7 +569,11 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
                              "and ", TypeStr(elem), " has none: ", why, " (§5.4)"));
             if (!c->defaultinit) c->defaultinit = DefaultCall(elem, c->line);
             auto logbase = cur.growlog.size();
+            // The default runs once for each element added, which may be
+            // none: one that does not return leaves the call returning still.
+            auto entryreach = reachable;
             ElemArg(c->defaultinit, elem, rv);
+            reachable = entryreach;
             CheckGrowsSince(logbase, rv, "the default elements allocated in a slice pool",
                             recvarr);
         }
