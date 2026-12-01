@@ -34,6 +34,7 @@ inline TypeCheck::LVal TypeCheck::CheckLValue(Node *n) {
         // constructed only by its own initializer (§11.1): before that has
         // run, no path may start at it, whether it reads or writes.
         if (vd->isglobal) RequireAssigned(vd, n);
+        if (deferbodies) NoteDeferMention(vd);
         id->vdef = vd;
         LVal lv;
         lv.type = vd->narrowed ? vd->narrowed : vd->type;
@@ -1009,6 +1010,7 @@ inline Val TypeCheck::CheckValue(Node *&n, TypeExpr *expected, bool callsite, bo
         auto litfloat = v.litfloat;
         MustFit(v, n, expected);
         NoRelRefCopy(n, expected);
+        NoLimitedLinkDrop(n, from, expected);
         if (reachable && expected->kind == TY_FLT) {
             if (IsIntT(from)) ToFloat(n, from, expected);
             else if (litfloat && !TypeEq(from, expected)) RetypeFlex(n, expected);

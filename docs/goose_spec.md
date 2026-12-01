@@ -1588,7 +1588,7 @@ A value is never a holder if its type cannot hold a reference to anything
 the array's elements contain by value, through any number of references. Nor
 is a value linked by relative references alone (a node pool) a holder of
 references into another array, since relative references point within their
-own root. Links within the array's own root are checked separately, below. A
+own root. Links within the array's own root are covered below. A
 reference to a whole array or table is not a reference into its elements,
 and a shrink leaves it pointing at the array or table:
 `struct Walk { start: Cell&, text: u8[>..]&, path: Pos[>..] }` holds nothing
@@ -1644,12 +1644,24 @@ at all, in `refs`.
 **Self-relative links into the array.** A self-relative link may point into
 the array from storage of the same root: another of its elements, a field of
 the value whose tail it is, or a fixed or limited array in that value. A
-shrink must not leave such a link naming an element it removes. Links stored
-in the removed elements go with them. A limited array's slots past its length
-(§5.3) keep what they hold, so links in them count while a reference or slice
-into those slots may be live. A shrink is an error where storage that
-survives it may hold a link that the compiler cannot show names an element
-the shrink keeps.
+shrink may leave such a link naming an element it removes, and so may one of
+a pool that an `in` pool link (§3.9) names. As in a limited array (§5.3), the
+removed slot keeps a value of the element type until the array grows over it
+and puts another there, which the link then reads: type-safe reuse (§9.4).
+The array stays topmost on its stack while it lives (§1.3), so nothing else
+is put there. This needs fixed-size elements. A sequential array's elements
+(§3.3) lie at offsets their sizes decide, so a removed one's bytes may come
+to lie in the middle of another: a clear or whole assignment of such an
+array is an error where storage of its root beside it may hold a link into
+it, or where it is a pool an `in` pool link names. Which elements a link
+names is not tracked. A whole assignment of the value the array is the tail
+of rebuilds that storage too, and passes.
+
+`trim_memory` (§1.2) hands back the pages past the stacks' tops zeroed, so a
+removed slot a link still names may read as zeros. A call of it is an error
+where some self-relative or `in` pool link points at a type that zero bytes
+are no value of: one holding a non-optional reference or an index type
+(§3.11) by value.
 
 A shrink must also preserve the storage that an enclosing `for` loop walks
 (§6.5). This includes every reference or slice on the path to the sequence,
@@ -1944,10 +1956,11 @@ created).
 
 A live element may therefore hold a self-relative link to a slot past the
 length. A result received as a value that keeps only the live elements, such
-as a `T[]` or a `T[>..]`, drops those slots, while §4.3 requires a
-relocation to keep reference targets the same. So receiving a limited array
-that way is an error where a live element may hold a self-relative link to a
-slot past its length.
+as a `T[]`, a `T[>..]` or a limited array of another capacity, drops those
+slots, while §4.3 requires a relocation to keep reference targets the same.
+So receiving a limited array as anything but its own type is an error where
+its element type can hold a self-relative link into the array: which slots
+such a link names is not tracked.
 
 ### 5.4 `reusable` arrays (safe allocation escape hatch)
 
@@ -2599,10 +2612,10 @@ Restrictions, all checked statically:
   would disturb the first's state.
 * The body does not name a local the function returns by name: that local
   is built at its result destination (§7.3), and is complete when the body
-  runs. Where the body may run as the function returns, including through a
-  `return … from` (§7.9), it does not reach that local through a reference,
-  slice or value holding one either, directly or in a function it calls.
-  What counts is what those may point at when the body runs.
+  runs. Nor does it reach that local through a reference, slice or value
+  holding one, directly or in a function it calls. What counts is anything
+  those may point at anywhere in the function, so that, like a name, such a
+  use is an error in any defer of the function, whichever exit runs it.
 * The body is checked where it is written: it names what is declared
   before it, and a `var` optional narrowed before it is not narrowed in it,
   since an assignment before an exit may have undone that. What the body
@@ -2768,7 +2781,10 @@ assigned or is returned to, and any branch's or body's value, whatever
 type it declares: `let n: i64 = stopped();` for a `stopped() -> Pair` that
 aborts. Its value never exists, and a specialization can make a call stop
 returning (a `const if`, §6.5) where another of the same function returns.
-Overload resolution still matches its declared type.
+Overload resolution still matches its declared type. A construct none of
+whose branches falls through has the type its branches' values declare,
+where they all declare the same one, as a lone such call has its own:
+`let p = if c { stopped() } else { stopped() };` makes `p` a `Pair`.
 
 After a proven exit, the remaining statements and trailing expression in
 that block are neither typechecked nor emitted. They still must parse.
@@ -4090,8 +4106,9 @@ gives no value (§6.4).
 
 ### 9.4 Type-safe reuse and stale references
 
-With `reusable` arrays and limited arrays, a stale reference can read a
-*different value of the correct type* (type-safe reuse). This can cause a logic
+With `reusable` arrays and limited arrays, and through a link to a removed
+element of a grow-only array of fixed-size elements (§5.1), a stale reference
+can read a *different value of the correct type* (type-safe reuse). This can cause a logic
 error, but not memory corruption, type confusion, or out-of-bounds access. Slot
 reuse allows these errors while avoiding a general-purpose allocator.
 
@@ -4698,7 +4715,11 @@ relative of the Linda tuple-space / coordination style.
   global views the same read-only bytes, and no program can tell this
   apart from a copy of its own. `const` globals with compile-time
   initializers are static data (§1.2), read-only and therefore shared as
-  they are.
+  they are. Any `const` global counts as static data here, whatever its
+  initializer, where its own references lead only to static data: no
+  instance writes it once the globals are initialized, before any worker
+  exists, so `const V: const i64[:] = A;` for a `const A = [1, 2];` may be
+  read by a worker.
 * Args and queue elements must be **flat** types (§1.1); values are copied
   in and out, which is cheap because Goose values are contiguous. A
   `thread_fn`'s parameters have no defaults (§7.1): `thread_spawn` passes
@@ -5206,7 +5227,9 @@ not take back its neighbors. macOS and Linux map the usable region read/write an
 kernel supply physical pages on touch. Fresh pages, including pages
 discarded by `trim_memory`, arrive zeroed from the OS. Reused stack memory
 is not zeroed. This is harmless, since uninitialized slots are unreachable
-(§5.3). A final gap after each region, never committed, turns runaway
+(§5.3). A removed slot a link may still name (§5.1) reads as zeros once its
+page is discarded, which the checker allows only where zeros are a value of
+what the link points at. A final gap after each region, never committed, turns runaway
 growth into a safe abort.
 
 ---
