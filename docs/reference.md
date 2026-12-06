@@ -1969,9 +1969,9 @@ A node is 16 bytes: two `i32`s and two 4-byte links. `cur.left .=
 pool.push(…)` pushes the node and stores the offset, and the push cannot
 invalidate `cur`, because nothing moves. Storing a self-relative link
 requires the compiler to see that the reference and the destination derive
-from the **same root array, exactly**: here both are `pool`. The offset is
-range-checked at the store only where the array could span more than the
-width holds.
+from the **same root array, exactly**: here both are `pool`. The store
+aborts if the signed byte distance from the link to its target does not
+fit the declared width.
 
 ### Copying values that hold self-relative links
 
@@ -3523,6 +3523,11 @@ foo(1, h)                            // a named function
 * A block's value type is inferred without the destination type its call
   meets, so a block's value cannot be `[]`. The storage that receives it
   is still known, and is used to check relative links in a fresh result.
+* A block's value is received after the block ends, like a bare block's
+  ([section 12](#12-lifetimes-roots-stores-and-writability)), so it may
+  not view the block's own locals or its by-value parameters:
+  `{ xs: i64[>..] => xs[..] }` is an error, even where the value is only
+  passed to another call.
 
 ```goose
 fn each_pair<T, F>(xs: T[:]) {
