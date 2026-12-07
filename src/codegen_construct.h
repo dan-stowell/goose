@@ -318,6 +318,48 @@ inline bool CodeGen::HasSelfRelRef(TypeExpr *t) {
 // its destination only as the named result built there (§3.9, §7.3): the
 // checker allows nothing else (TypeCheck::AllowNamedResult), and a copy
 // would keep offsets measured from the local.
+// Leaves the linear values the C lvalue lv of type t holds empty
+// (docs/design/ownership.md): a null reference, an empty slice, each of them
+// all zero bits, as their default is (EmitDefaultInto).
+inline void CodeGen::EmitLinearEmpty(const string &lv, TypeExpr *t) {
+    if (t->lq) {
+        L("GS_MEMZERO(&", lv, ", sizeof(", lv, "));");
+        return;
+    }
+    if (t->kind != TY_STRUCT) return;
+    auto si = SI(t);
+    for (size_t i = 0; i < si->st->fields.size(); i++) {
+        auto ft = si->ftypes[i];
+        if (!ft || !HoldsLinearOf(ft, [&](TypeExpr *x) { return FieldRuns(x); })) continue;
+        EmitLinearEmpty(cat(lv, ".", Sanitize(si->st->fields[i].name)), ft);
+    }
+}
+
+// The place take() or replace() exchanges a value of type t at, resolved
+// now, as a C lvalue through a pointer nothing later can move.
+inline string CodeGen::LinearPlace(Node *n, TypeExpr *t) {
+    auto lv = GenLocNow(n);
+    if (lv.t->kind == TY_REF && t->kind != TY_REF) DerefLoc(lv);
+    if (!lv.val || lv.ispref)
+        Fail(n->line, "internal: a linear value in storage with no C layout of its own");
+    auto p = T();
+    L(CT(lv.t), " *", p, " = &(", lv.s, ");");
+    return cat("(*", p, ")");
+}
+
+// The relative-reference slot take() or replace() exchanges, resolved now:
+// a loc at the slot's address, held in a local nothing later can move.
+inline CodeGen::Loc CodeGen::RelSlotNow(Node *n) {
+    auto lv = GenLocNow(n);
+    string faddr, off;
+    RelParts(lv, faddr, off);
+    auto p = T();
+    L("uint8_t *", p, " = ", faddr, ";");
+    lv.s = p;
+    lv.val = false;
+    return lv;
+}
+
 inline void CodeGen::NoSelfRelCopy(Node *val) {
     auto id = Is<Ident>(val);
     if (id && id->vdef && id->vdef->type && HasSelfRelRef(id->vdef->type))

@@ -1158,6 +1158,7 @@ struct CodeGen {
     // temporary that later statements cannot change (IndexLoc).
     bool locnow = false;
     Loc GenLocNow(Node *n);
+    Loc RelSlotNow(Node *n);
     bool QuietValue(Node *n);
     bool StableDest(Node *n);
     string BytesTemp(string &stk);
@@ -1308,6 +1309,8 @@ struct CodeGen {
     bool NeedsResultLocation(TypeExpr *t) { return IsFix(t) && t->kind != TY_REF && HasRelRef(t); }
     bool HasSelfRelRef(TypeExpr *t);
     void NoSelfRelCopy(Node *val);
+    void EmitLinearEmpty(const string &lv, TypeExpr *t);
+    string LinearPlace(Node *n, TypeExpr *t);
     bool HasUninitSlots(TypeExpr *t);
 
     // A frame object's tail can hold a link to its separately allocated

@@ -437,6 +437,10 @@ Built-in members, which exist as the rules above allow:
   nowhere else: not in another field or element, nor inside an element. A
   parameter's storage is checked at each call (§10.2). A reference rooted
   elsewhere is a compile error.
+* `.index_of(r, msg) -> i64`: the same, for an `r` that is not rooted at the
+  array exactly. The call then checks as it runs that `r` is aligned to an
+  element inside the current length, and aborts with the string literal
+  `msg` otherwise.
 
 Growth always supplies element values, so no operation can expose
 uninitialized slots (§5.3). Per UFCS these are ordinary functions:
@@ -2069,6 +2073,69 @@ Only a plain reference variable or parameter is a pool reference: an
 optional one, a field, an element and a function's result are not, even
 where they point at a pool.
 
+### 5.5 Linear handles (experimental)
+
+`linear` and `trusted fn` implement the linear form of
+[design/ownership.md](design/ownership.md), to gain experience with it; the
+rules may change. The [reference](reference.md#linear-handles) shows them in
+use. They are checked and erased: no destructor exists and no code runs at a
+scope exit, apart from the one length check below.
+
+* **Types.** `linear` qualifies a reference (plain, optional, or a fixed-width
+  relative link), a slice, a non-root struct or an integer that is no index
+  type. It is written first in the type, before `const`. A struct with a
+  `linear` field *holds* linear values: it is fixed-size, neither flat nor
+  image-safe, and each such field is *emptyable*: a `linear T?`, a
+  `linear T[:]`, or a struct of those. A linear value is no enum payload, no
+  element of a fixed or frozen array and no field of a root struct, and a
+  global holding one is emptyable or a growable array. `(linear T)&` is not a
+  type: a reference to a linear value has its plain type.
+* **The obligation.** A local or parameter whose type holds a linear value is
+  *held* once bound, and is *consumed* exactly once on every path to the end
+  of its scope, to a `return`, to a `break` or `continue` that leaves its
+  scope, and to a call that may return past it (§7.11). A use at a
+  destination whose type holds a linear value consumes it: an argument for a
+  `linear` parameter, the value returned for a `linear` result, the initializer
+  of a linear field or of a pushed element, the initializer of a declaration
+  whose annotation holds a linear value, the new value of `replace`. A `defer`
+  whose body consumes a variable declared outside it claims the variable for
+  every exit of the block the `defer` is in. Any other use reads the value
+  as its plain type and consumes nothing. Where paths join, a variable's
+  states agree; a loop body does not consume a variable declared outside it
+  without giving it a value again.
+* **No type written.** A declaration without an annotation, and a result
+  type that is inferred (§7.1), take over a linear value that no variable
+  holds: a call's result, a literal, a `take`. Given a variable that holds
+  one, each is an error: the move is written with the type
+  (`let b: linear T& = a`, `-> linear T&`), the borrow as `let b .= a`. A
+  block's value moves as it is, since a block has no result type to write.
+* **Empty values.** A variable of type `linear T?` or `linear T[:]` known to
+  hold null or the empty run owes nothing: after a `null` or `[]`, after
+  `take`, and where a condition found it null.
+* **Storage.** `take(place)` yields the linear value a place holds and leaves
+  its empty value; `replace(place, v)` stores `v` and yields what was there.
+  An assignment to storage holding a linear value is an error, except to a
+  variable that holds nothing, to a field the function has seen emptied
+  through the same variable since the last store of a linear value or call
+  that may make one, and in a `trusted fn`.
+* **Arrays.** For a growable array whose elements hold linear values, `push`
+  consumes its argument and `pop` yields the element as a linear value;
+  `clear`, `pop_n`, `resize`, `append`, `copy`, assignment of the whole
+  array and iteration by value are errors. A local such array aborts where
+  its scope ends unless its length is zero.
+* **`trusted fn`.** In a function declared `trusted` (which an `extern` one
+  is not), a plain value may be returned or stored as a linear one, a `linear`
+  parameter need not be consumed, and storage holding linear values may be
+  assigned. Where a trusted fn ends without consuming a linear reference
+  parameter whose pointee holds linear values, every linear field of the pointee
+  is known empty, or it is an error; a linear slice parameter whose elements
+  hold linear values is an error.
+* **Not carried.** An untyped parameter never becomes `linear`: it borrows. A
+  linear value does not cross `thread_spawn`, a queue or `to_bytes`. The code
+  generated differs only by the stores of `take` and `replace`, the emptying
+  of the linear fields of a struct variable that was moved, and the length
+  check above.
+
 ---
 
 ## 6. Expressions and arithmetic
@@ -2568,11 +2635,18 @@ unify as constant arithmetic unifies them and compare at that type; an
 integer beside a float converts (§6.3); booleans and strings take `==` and
 `!=` only. A value computed at runtime, a local, a literal parameter (§7.7)
 or a field read is an error, never a runtime branch. The queries, valid in
-a `const if` condition only, are `has_default<A>`, `true` exactly when the
+such a condition only, are `has_default<A>`, `true` exactly when the
 field an accessor `A` from `fields<T>` stands for declares a written
-`= ...`, and `same<T1, T2>`, `true` when two types are identical after
-substitution, qualifiers included. The names `has_default` and `same` are
-contextual there and identifiers elsewhere.
+`= ...`; `same<T1, T2>`, `true` when two types are identical after
+substitution, qualifiers included; and `holds_linear<T>`, `true` when the type
+holds a linear value (§5.5). The names `has_default`, `same` and `holds_linear`
+are contextual there and identifiers elsewhere.
+
+**Specialization-time assertion.** `const assert c, "message";` is a
+statement whose condition is one a `const if` takes. Where it is false in a
+specialization, the program is rejected with the message; where it is true
+the statement is nothing. `assert` is contextual after `const`, unless `=`
+or `:` follows it, which declares a constant of that name.
 
 ```goose
 fn missing<T>(seen: bool[:]) {
@@ -4779,6 +4853,7 @@ The language's own functions:
 | `abort(msg: u8[:])`, `exit(code: i64)` | end the program; both diverge (§9.3) |
 | `copy(x) -> T` | a fresh copy of the stored value `x` names (§4.1) |
 | `default<T>() -> T` | the value a fixed-size `T` has before anything is written to it (§4.2) |
+| `take(place) -> T`, `replace(place, v) -> T` | the linear value a place holds, which is left empty or holding `v` (§5.5) |
 | `hardware_threads() -> i64`, `thread_spawn(worker, args…) -> i64`, `thread_spawn_contained(worker, args…) -> i64`, `thread_wait(id) -> bool`, `thread_wait(id, msg) -> bool` | workers (§11.2) |
 | `qput(v) -> bool`, `qget<T>() -> T`, `qget<T>(ms) -> T, bool`, `qpoll<T>() -> T, bool` | the typed queues (§11.2) |
 | `qlimit<T>(n)` | a queue's limit of messages (§11.2) |
@@ -4800,7 +4875,7 @@ And the array members, ordinary functions of their receiver per UFCS
 | `.push(v) -> T&` | limited, grow-only, grow-shrink | one element, constructed in place (§3.3) |
 | `.append(src)` | limited, grow-only, grow-shrink | an array or slice of elements (§3.3) |
 | `.pop() -> T`, `.pop_n(n)`, `.resize(n, v?)`, `.clear()` | limited, grow-shrink; grow-only where §5.1 allows a shrink | shrinking, and growing with a fill value (§3.3, §5) |
-| `.index_of(r) -> i64` | fixed, limited, grow-only, grow-shrink | the index of the element `r` refers to (§3.3) |
+| `.index_of(r, msg?) -> i64` | fixed, limited, grow-only, grow-shrink | the index of the element `r` refers to; with a message, checked as the program runs (§3.3) |
 | `.range_index(s, msg?) -> i64` | the same, fixed-size elements | checked start of a contained slice; zero for empty (§3.3) |
 | `.check_length(n, msg?) -> i64` | grow-only, grow-shrink, fixed-size elements | validate a count without allocating (§3.3) |
 | `.move_from(src)` | slices, fixed-size elements | checked equal-length copy, safe for overlapping slices (§3.3) |
@@ -5267,7 +5342,7 @@ field       := ("let" | "const")? ident ":" type ("=" expr)? | "pad" intlit?
 typealias   := "type" declname "=" type ";"
 generics    := "<" ident (":" type)? ("," ident (":" type)?)* ">"
 
-fndecl      := "deprecated" strlit? "checkfree"? ("export" strlit? | "extern" strlit?)?
+fndecl      := "deprecated" strlit? "trusted"? "checkfree"? ("export" strlit? | "extern" strlit?)?
                "checkfree"? "simd"? "inline"? "recursive"? ("fn" | "thread_fn")
                declname generics? "(" params? ")" ("->" rettypes)?
                (blockexpr | ("=" strlit)? ";")
@@ -5275,6 +5350,7 @@ fndecl      := "deprecated" strlit? "checkfree"? ("export" strlit? | "extern" st
                                                  // "extern" strlit: deprecated, the same
                                                  // "deprecated" strlit: a call or value warns (§7.15)
                                                  // checkfree at most once (§7.14)
+                                                 // trusted: not with extern (§5.5)
                                                  // nested: ident only
 externblock := "extern" strlit "{" externmember* "}"   // §7.10: the library, then its functions
 externmember := "fn" declname "(" params? ")" ("->" rettypes)? ("=" strlit)? ";"
@@ -5286,7 +5362,7 @@ rettypes    := type ("," type)*                  // no parens in declarations
 globaldecl  := ("reusable" ("[" "]")?)? ("let" | "var" | "const") declname (":" type)? ("=" expr)? ";"
                                                  // no initializer: var with a type only
 
-type        := "const"? (prim | qname tyargs? | "(" type ")") postfix*
+type        := "linear"? "const"? (prim | qname tyargs? | "(" type ")") postfix*   // linear: §5.5
              | "const"? indextype                // no postfix (§3.11)
                                                  // const: the first & or [:] (§9.5)
 indextype   := ("u8"|"u16"|"u32"|"u64") ("in" | "upto") qname
@@ -5317,7 +5393,9 @@ constfor    := "const" "for" "<" identlist ">" "in" source blockexpr   // §6.5;
 source      := ("fields" | "variants" | "types") tyargs                // initializer or arm
              | "[" exprlist? "]"                                       // list in those lists
 constif     := "const" "if" expr blockexpr ("else" (constif | blockexpr))?  // §6.5; likewise
-                                                 // expr: constants, has_default<A>, same<T, U>
+                                                 // expr: constants, has_default<A>, same<T, U>,
+                                                 // holds_linear<T>
+constassert := "const" "assert" expr "," STRING ";"   // §6.5; expr as a constif's
 
 expr        := control | binary
 control     := ifexpr | matchexpr | blockexpr | loops | jumps

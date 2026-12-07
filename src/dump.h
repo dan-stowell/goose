@@ -65,11 +65,13 @@ inline void TypeExpr::Dump(string &s, size_t limit) const {
             if (IsRefOrSlice(p)) return true;
         return false;
     };
+    // `linear` binds as `const` does, and is written before it.
+    if (lq) s += "linear ";
     if (cq) s += "const ";
     auto SubDump = [&](const TypeExpr *inner) {
         // An index type takes no postfix of its own: `(u32 in a)[>..]`.
-        auto parens = inner->kind == TY_FN || inner->cq || inner->ix ||
-                      (cq && chainhasrs(inner));
+        auto parens = inner->kind == TY_FN || inner->cq || inner->lq || inner->ix ||
+                      ((cq || lq) && chainhasrs(inner));
         if (parens) s += "(";
         inner->Dump(s, limit);
         if (parens) s += ")";
@@ -381,12 +383,22 @@ inline void DumpFragments(string &s, int ind, const Block *body, bool armfragmen
     }
 }
 
+inline void ConstAssert::Dump(string &s, int ind) const {
+    s += "const assert ";
+    DumpOperand(s, cond, ind);
+    s += ", ";
+    msg->Dump(s, ind);
+}
+
 inline void ConstQuery::Dump(string &s, int) const {
     if (query == Q_SAME) {
         s += "same<";
         types[0]->Dump(s);
         s += ", ";
         types[1]->Dump(s);
+    } else if (query == Q_HOLDS_LINEAR) {
+        s += "holds_linear<";
+        types[0]->Dump(s);
     } else {
         Append(s, "has_default<", name);
     }
@@ -716,6 +728,7 @@ inline void FnDecl::Dump(string &s, int ind) const {
         // Ast::Dump prints around the run of them.
         if (sf->dylib.empty()) s += "extern ";
     }
+    if (sf->trusted) s += "trusted ";
     // A nested function takes its enclosing function's checkfree.
     if (sf->checkfree && !(sf->isnested && sf->outer && sf->outer->checkfree))
         s += "checkfree ";

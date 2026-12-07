@@ -36,6 +36,8 @@ inline TypeCheck::LVal TypeCheck::CheckLValue(Node *n) {
         if (vd->isglobal) RequireAssigned(vd, n);
         if (deferbodies) NoteDeferMention(vd);
         id->vdef = vd;
+        id->linearmove = false;
+        if (vd->linear && vd->assigned && linearassigning != n) UseLinear(vd, n);
         LVal lv;
         lv.type = vd->narrowed ? vd->narrowed : vd->type;
         lv.var = vd;
@@ -837,8 +839,10 @@ inline TypeExpr *TypeCheck::StorageType(const Val &v) {
 }
 
 inline bool TypeCheck::BindsRef(const Val &v, TypeExpr *dt) {
-    return dt->kind == TY_REF && v.lvalue && v.type->kind != TY_REF && !v.isnull &&
-           TypeEq(StorageType(v), dt->ref->sub);
+    if (dt->kind != TY_REF || !v.lvalue || v.type->kind == TY_REF || v.isnull) return false;
+    // A reference to a linear value's storage borrows it, as its plain type.
+    auto st = StorageType(v);
+    return TypeEq(st->lq && st->kind != TY_SLICE ? ast.BorrowedOf(st) : st, dt->ref->sub);
 }
 
 inline bool TypeCheck::IsNonFixedLValue(const Val &v) {
@@ -963,6 +967,15 @@ inline Val TypeCheck::CheckInferredResult(Node *&n, FnSpec *tspec) {
         Error(n, "cannot infer the element type of []: an omitted result type is taken from "
                  "the value returned (§7.1); declare the function's result type");
     if (IsNonFixedLValue(v) && !IsOwnLocal(n)) n = AutoRef(n, v);
+    // A linear value returned is the caller's from here on: one nothing holds
+    // yet, where the result type is inferred (LinearVarNamed).
+    if (v.type && !v.isnull && !v.emptyarr && (linearused || v.type->lq) && HoldsLinear(v.type)) {
+        if (auto src = LinearVarNamed(n); src && !v.pointee)
+            Error(n, cat("the result type of ", tspec->sf->name, " is inferred, which does not "
+                         "say that the linear value ", src->name, " holds moves out: declare it "
+                         "(-> ", TypeStr(v.type), ")"));
+        ConsumeLinear(n, v.pointee);
+    }
     // All of a multi-value call's results are forwarded, as they are.
     if (auto c = Is<Call>(n); c && c->rettypes.size() > 1) return v;
     NoRelRefCopy(n, v.type);
@@ -1007,7 +1020,19 @@ inline Val TypeCheck::CheckValue(Node *&n, TypeExpr *expected, bool callsite, bo
     if (auto c = Is<Call>(n); c && c->builtin == B_DEFAULT &&
         v.type->kind != TY_ARRAY && Is<StructLit>(c->defaultinit))
         n = c->defaultinit;
-    auto dt = expected && expected->kind != TY_VOID ? expected : DecayedType(v);
+    // A linear value (docs/design/ownership.md) meets no destination type
+    // here as what it is where a variable or a fresh value gives it, which
+    // whatever takes it consumes: a handle stays the reference it is. Read
+    // out of other storage it is a borrow, of its plain type.
+    auto linearval = (linearused || (v.type && v.type->lq)) && v.type && !v.isnull && !v.emptyarr &&
+                  HoldsLinear(v.type);
+    auto keeplinear = false;
+    if (linearval && (!expected || expected->kind == TY_VOID)) {
+        if (!LinearPlace(n)) keeplinear = IsPlainRef(v.type);
+        else if (v.type->lq) v.type = ast.BorrowedOf(v.type);
+    }
+    auto dt = expected && expected->kind != TY_VOID ? expected
+                                                    : keeplinear ? v.type : DecayedType(v);
     // An argument's parameter may bind the branch by reference instead, which
     // makes the & redundant another way: the argument's check against it
     // says which (argpath, RefCopyWarnings).
@@ -1017,7 +1042,9 @@ inline Val TypeCheck::CheckValue(Node *&n, TypeExpr *expected, bool callsite, bo
     Val copied;
     if (!expected || expected->kind == TY_VOID) {
         if (branchcopy) CheckBranchCopy(v, n, dt, copied);
-        if (!inferred || !IsNonFixedRef(v)) v = DecayRef(v);
+        if (!keeplinear && (!inferred || !IsNonFixedRef(v))) v = DecayRef(v);
+        // A branch's value becomes its construct's: a move.
+        if (linearval && branchcopy && HoldsLinear(v.type)) ConsumeLinear(n, v.pointee);
     } else {
         if (!callsite && expected->kind == TY_REF && UserRefOf(n))
             Warn(n, cat("redundant &: ", ExprStr(Is<Unary>(n)->child),
@@ -1028,9 +1055,14 @@ inline Val TypeCheck::CheckValue(Node *&n, TypeExpr *expected, bool callsite, bo
         if (!KeepsRef(v, expected)) v = DecayRef(v);
         auto from = LoadType(v.type);
         auto litfloat = v.litfloat;
+        // What the destination takes over, where its type holds an
+        // obligation; any other destination borrows (FitsAt).
+        auto moved = linearval && !v.isnull && HoldsLinear(v.type);
+        auto viaref = v.pointee;
         MustFit(v, n, expected);
         NoRelRefCopy(n, expected);
         NoLimitedLinkDrop(n, from, expected);
+        if (moved && reachable && HoldsLinear(expected)) ConsumeLinear(n, viaref);
         if (reachable && expected->kind == TY_FLT) {
             if (IsIntT(from)) ToFloat(n, from, expected);
             else if (litfloat && !TypeEq(from, expected)) RetypeFlex(n, expected);
@@ -1055,6 +1087,8 @@ inline Val TypeCheck::CheckValueAt(Node *&n, TypeExpr *expected, Dest d, bool ca
 inline Val TypeCheck::Operand(Node *n) {
     DestScope ds(*this, Dest {});
     auto v = DecayRef(CheckV(n, nullptr));
+    // An operator reads a linear value, which borrows it.
+    if (v.type && v.type->lq) v.type = ast.BorrowedOf(v.type);
     n->exprtype = v.type;
     // An operator computes with the number an index type holds (§3.11), so
     // nothing it computes is one. The operand keeps its type for the
@@ -1112,6 +1146,29 @@ inline void TypeCheck::MustFit(Val &v, Node *n, TypeExpr *dt) {
 // slots pass curdst null: parameters always die before their arguments'
 // roots).
 inline bool TypeCheck::FitsAt(Val &v, TypeExpr *dt) {
+    if (!dt->lq && !(v.type && v.type->lq)) return FitsPlain(v, dt);
+    // Linear values (docs/design/ownership.md): a destination that is not
+    // linear borrows a linear value, as its plain type. A linear destination
+    // takes a linear value, a null or a [], which hold nothing, and in a
+    // trusted fn a plain value, whose obligation begins there.
+    if (!dt->lq) {
+        if (!BindsRef(v, dt)) v.type = ast.BorrowedOf(v.type);
+        return FitsPlain(v, dt);
+    }
+    if (!v.type->lq && !v.isnull && !v.emptyarr && !InTrusted()) {
+        fitfail = cat("expected a linear value of type ", TypeStr(dt), ", got a ",
+                      TypeStr(BindsRef(v, ast.BorrowedOf(dt)) ? ast.BorrowedOf(dt) : v.type),
+                      ", which carries no obligation: only a function declared to return a "
+                      "linear value, or a trusted fn, makes one");
+        return false;
+    }
+    if (v.type->lq) v.type = ast.BorrowedOf(v.type);
+    if (!FitsPlain(v, ast.BorrowedOf(dt))) return false;
+    v.type = dt;
+    return true;
+}
+
+inline bool TypeCheck::FitsPlain(Val &v, TypeExpr *dt) {
     auto t = v.type;
     // An lvalue at a reference destination is the reference to it (§4.1),
     // a `const T&` where the lvalue is read-only (§9.5).
@@ -1455,6 +1512,10 @@ inline TypeExpr *TypeCheck::UnifyBranch(TypeExpr *a, TypeExpr *b, Node *at, bool
     if (!a) return b;
     if (!b) return a;
     if (TypeEq(a, b)) return a;
+    if (a->lq != b->lq && wantvalue)
+        Error(at, cat("branches disagree: one gives a linear value (", TypeStr(a->lq ? a : b),
+                      "), which moves, and the other a ", TypeStr(a->lq ? b : a),
+                      ", which it only borrows"));
     if (TopConstEq(a, b)) return a->cq ? a : b;   // Read-only in one branch: in both.
     if (a->kind == TY_INT && b->kind == TY_INT && (a->ix || b->ix)) {
         // Index or bound types of one array join at the wider width, as a
@@ -3290,6 +3351,7 @@ inline void TypeCheck::CheckStmts(Block *b) {
         blockpos.back().idx = i;
         if (auto cf = Is<ConstFor>(b->stmts[i])) b->stmts[i] = ExpandStatements(cf);
         if (auto ci = Is<ConstIf>(b->stmts[i])) b->stmts[i] = ExpandSelection(ci);
+        if (auto ca = Is<ConstAssert>(b->stmts[i])) b->stmts[i] = ExpandAssertion(ca);
         CheckStmt(b->stmts[i]);
     }
     if (lost(b->stmts.size())) throw Abandoned {};
@@ -3529,12 +3591,14 @@ inline void TypeCheck::CheckStmt(Node *n) {
     // the function's locals outlive it.
     FlagScope rs(inreturn, false);
     NodeScope ns(*this, n);
-    if (auto vd = Is<VarDecl>(n)) { CheckVarDecl(vd, false); return; }
-    if (auto a = Is<Assign>(n)) { CheckAssign(a); return; }
-    if (auto x = Is<IncDec>(n)) { CheckIncDec(x); return; }
-    if (auto fd = Is<FnDecl>(n)) { DeclareLocalFn(fd); return; }
-    if (auto d = Is<Defer>(n)) { CheckDefer(d); return; }
-    CheckStmtExpr(n);
+    auto fresh = cur.linearfresh.size();
+    if (auto vd = Is<VarDecl>(n)) CheckVarDecl(vd, false);
+    else if (auto a = Is<Assign>(n)) CheckAssign(a);
+    else if (auto x = Is<IncDec>(n)) CheckIncDec(x);
+    else if (auto fd = Is<FnDecl>(n)) DeclareLocalFn(fd);
+    else if (auto d = Is<Defer>(n)) CheckDefer(d);
+    else CheckStmtExpr(n);
+    NoLinearDropped(fresh);
 }
 
 }  // namespace goose
