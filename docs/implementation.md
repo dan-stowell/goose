@@ -6656,7 +6656,7 @@ state. The registry is sized to the program's region count; the runtime
 allocates it as the thread program starts and frees it together with the
 thread program's regions.
 
-**Trimming.** `os.trim_memory` (`gs_trim_memory`) walks the calling thread
+**Trimming.** `trim_memory` (`gs_trim_memory`) walks the calling thread
 program's registry and gives back each region's complete pages above its
 stack's top. Windows decommits them, stopping at the highest page the fault
 handler has committed (`gs_region::committed`). Linux drops them with
@@ -7836,15 +7836,20 @@ walk of the clones records what the source alone does not say:
   the call). It is read from the clone's own names (an arm a `const for`
   generated has no counterpart among the arms of the source's match).
 * `patternvariants`: the variant each match pattern's name resolved to.
+* `constextra`: integer literal spellings and literal `bool`/string constant
+  values captured before the optimizer mutates initializers.
 
 A binding with no place is one the compiler synthesized, such as a block's
 implicit `it`.
 
 **Features** (`lsp_features.h`). Each request locates its file's analysis
 and the occurrence at its position (`Locate`, `FileIndex::At`). Hover
-renders a declaration header (`FnHeader`, `VariantHeader`), the type a clone
-gave the node, the specializations a function has (`SpecsText`) and the
-documentation comment (`DocText`, with the `//` stripped); for builtins
+renders a declaration header (`FnHeader`, `VariantHeader`, `VarDefHeader`), the
+type a clone gave the node, `= value` on a `let` or `const` header when every
+checked clone agrees on a checker-folded numeric constant (`VarDef::constknown`)
+or literal bool/string (`Analysis::constextra`, `DeclConstValue`), the
+specializations a function has (`SpecsText`) and the documentation comment
+(`DocText`, with the `//` stripped); for builtins
 (`builtins.h`, `builtindocs` compact form strings, compile-time checked via
 `CheckBuiltinDocs()`), it renders the arity-matched form, concrete call
 types and documentation (or all forms without concrete types when uncalled or
