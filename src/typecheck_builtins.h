@@ -118,7 +118,7 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
             {
                 DestScope ds(*this, Dest {});
                 for (size_t i = 0; i < spec->argtypes.size(); i++) {
-                    if (HoldsIndexT(spec->argtypes[i])) ThreadIndexError(c, spec->argtypes[i]);
+                    if (HoldsIndexT(spec->argtypes[i], true)) ThreadIndexError(c, spec->argtypes[i]);
                     CheckArg(args[1 + i], spec->argtypes[i]);
                 }
             }
@@ -141,7 +141,7 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
             NoUntypedEmptyArray(av, args[0], d.name);
             if (av.type->kind == TY_VOID || av.type->kind == TY_FN || !IsFlat(av.type))
                 Error(c, cat("queue elements must be flat (§11.2), not ", TypeStr(av.type)));
-            if (HoldsIndexT(av.type)) ThreadIndexError(c, av.type);
+            if (HoldsIndexT(av.type, true)) ThreadIndexError(c, av.type);
             NoteQueue(true, av.type, c);
             // false when the queue is full (§11.2); a call statement drops it.
             Val ok;
@@ -157,7 +157,7 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
             ValidateType(t, c->line, VT_LOCAL);
             if (!IsFlat(t))
                 Error(c, cat("queue elements must be flat (§11.2), not ", TypeStr(t)));
-            if (HoldsIndexT(t)) ThreadIndexError(c, t);
+            if (HoldsIndexT(t, true)) ThreadIndexError(c, t);
             // A limit, or a wait's milliseconds.
             if (!args.empty()) CheckArg(args[0], ast.inttypes[IS_I64]);
             if (d.kind == B_QLIMIT) {
@@ -1347,7 +1347,7 @@ inline bool TypeCheck::ShrinkMayMove(VarDef *root, TypeExpr *bound, TypeExpr *t)
 inline void TypeCheck::CheckHeldShrinks(Node *at, const string &op, VarDef *root,
                                         const string &what, bool growonly, TypeExpr *bound) {
     HeldOperands([&](const Held &h) {
-        auto &[node, v, location, render, elems, loop, reread, inplace] = h;
+        auto &[node, v, location, render, elems, loop, reread, inplace, replaced] = h;
         // A variable of the loop's body is made after its sequence and gone
         // before it, so neither the sequence nor what it holds can lie in
         // or refer into that variable's storage (§9.2).
@@ -1415,7 +1415,8 @@ inline void TypeCheck::CheckHeldShrinks(Node *at, const string &op, VarDef *root
         if (node->line.line != at->line.line || node->line.fileidx != at->line.fileidx)
             expr = cat(expr, " (at ", Where(node->line), ")");
         if (location)
-            Error(at, cat(shrink, expr, ", which the assignment writes after it, may be in ",
+            Error(at, cat(shrink, expr, replaced ? ", which replace writes after it, may be in "
+                                                 : ", which the assignment writes after it, may be in ",
                           what, sec));
         if (elems)
             Error(at, cat(shrink, "the elements of ", expr, ", which the statement reads after it, ",
@@ -2737,6 +2738,9 @@ inline bool TypeCheck::HolderMayPointInto(VarDef *holder, VarDef *arr, TypeExpr 
         if (StoredLater(i)) continue;
         auto hit = false;
         if (e.src && e.src->isglobal) {
+            // A global's contents outlive it, so they cannot point into a
+            // concrete local array. A parameter class may still name a global.
+            if (arr->type && !WithinDepth(arr, e.src)) continue;
             // A global's stores may come from functions not checked yet, so
             // its type decides: any reference it can hold to something the
             // array can contain.
@@ -2744,6 +2748,7 @@ inline bool TypeCheck::HolderMayPointInto(VarDef *holder, VarDef *arr, TypeExpr 
             if (e.src->type) RefPointees(e.src->type, ps);
             for (auto pt : ps)
                 hit |= (IsU8(pt) && (!arrtype || Viewable(arrtype))) || contains(pt);
+            if (hit) *where = e.at;  // The copy's location, not a store in the global.
         } else if (e.src && !e.src->type && e.classread) {
             // Out of the storage of a parameter's class alone: what the
             // activation stored there, from its first event on, the stores
